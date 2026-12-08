@@ -140,8 +140,8 @@ My EDA also treated soft credits as non-giving and called Passport viewing a dea
 ├── PBS_Utah_Major_Donor_Model.Rmd
 ├── first_time_vs_returning.png
 ├── soft_credits.png
-├── topk_vs_rule.png        
-└── PBS_Utah_Individual_EDA.Rmd
+└──topk_vs_rule.png        
+ 
 
 ```
 
