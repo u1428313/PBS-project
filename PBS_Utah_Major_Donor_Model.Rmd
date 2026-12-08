@@ -1,0 +1,1018 @@
+---
+title: "PBS Utah — Predicting Future Major Donors"
+subtitle: "IS 6813 Capstone · Individual Modeling Notebook"
+author: "Taylor Hatch"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+    df_print: kable
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+invisible(suppressWarnings(try(Sys.setlocale("LC_ALL", "en_US.UTF-8"), silent = TRUE)))   # UTF-8 so dashes and symbols draw correctly
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 4.6, dpi = 150, fig.align = "center")
+```
+
+```{r libs}
+library(data.table)   # fast joins and aggregation for multi-million-row files
+library(ggplot2); library(scales); library(knitr)
+library(rpart)        # decision tree
+library(ranger)       # random forest
+library(xgboost)      # gradient boosting
+
+set.seed(6813)
+# one palette for the whole notebook: blue = the model, amber = the benchmark, coral = the thing to look at, grey = everything else
+pal <- c(blue = "#1d6fa5", orange = "#f4a259", aqua = "#2a9d8f", grey = "#a0a9b8", navy = "#14213d", coral = "#e76f51", gold = "#e9c46a")
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+                  panel.grid.major.y = element_line(color = "#e6e9ef"),
+                  plot.title = element_text(face = "bold", size = 14, color = "#14213d"), plot.title.position = "plot",
+                  plot.subtitle = element_text(color = "#5b6475", margin = margin(b = 10)),
+                  axis.text = element_text(color = "#3d4455"), axis.title = element_text(color = "#3d4455"),
+                  legend.position = "top", legend.title = element_blank(), plot.margin = margin(12, 16, 8, 12)))
+pct <- function(x, d = 1) percent(x, accuracy = 10^-d)
+
+# fiscal year runs July-June: July 2025 -> FY2026
+fy_of <- function(d) as.integer(year(d) + (month(d) >= 7L))
+clean_names <- function(x) gsub("^_|_$", "", gsub("[^a-z0-9]+", "_", tolower(x)))
+# Where the ten data files live. Put them in a folder called "data" next to this .Rmd (or set data_dir yourself).
+# rd() looks in a few likely folders and accepts .csv or .txt, so file-extension differences do not break the load.
+data_dir <- NULL                                    # e.g. data_dir <- "~/Desktop/Final_project_Taylor/data"
+data_candidates <- c(data_dir, "data", "tables", ".", "..", file.path("..", "data"))
+rd <- function(f, ...) {
+  base <- tools::file_path_sans_ext(f)
+  hits <- as.vector(outer(data_candidates, c(".csv", ".txt", ".tsv"), function(d, e) file.path(d, paste0(base, e))))
+  hit <- hits[file.exists(hits)][1]
+  if (is.na(hit)) stop("Cannot find '", base, "' (.csv/.txt). Looked in: ", paste(unique(data_candidates), collapse = ", "),
+                       ". Current working directory: ", getwd(), ". Put the data files in a 'data' folder next to this notebook or set data_dir.", call. = FALSE)
+  fread(hit, na.strings = c("", "NA"), ...)
+}
+```
+
+# Summary of results
+
+```{r summary-placeholder, include=FALSE}
+# numbers for the summary are filled in from the results computed later in the notebook
+```
+
+**Goal.** Rank the people PBS Utah already knows by how likely they are to give **$1,200 or more** (payments plus soft credits) in the next fiscal year, so Major Gifts officers can work the most promising prospects first.
+
+**Approach.** Each prospect-year is one row: giving history through year *t*, with the outcome measured in year *t+1*. We validate forward in time, compare a benchmark ("last year's giving") with logistic regression, a decision tree, a random forest, XGBoost and an ensemble, tune on earlier years only, and test the chosen model on the FY2026 outcome it never saw.
+
+**Result.** The best model by cross-validation is XGBoost. Last year's giving is already a strong free rule, so the model adds a **modest, uncertain improvement**, mostly in the middle of the ranked list, and its main value is a ranked, documented list that includes people outside today's officer portfolios. Exact holdout figures, confidence ranges and the business validation are in the *Results* section at the end.
+
+**Pattern that matters most.** Most $1,200+ giving years exist only because of soft credits (DAF, IRA and similar). A payments-only view would miss nearly every major donor.
+
+The ranked FY2027 prospect list is saved as a CSV alongside this notebook.
+
+## Key terms used in this notebook
+
+| Term | Plain-language meaning |
+|---|---|
+| **Major donor** | Someone whose credited giving (payments plus soft credits) reaches $1,200 or more in a fiscal year |
+| **Soft credit** | A gift made through someone else's money, such as a donor-advised fund (DAF) or IRA, that is credited to the person who recommended it |
+| **Prospect** | A person who has given before but is below $1,200 this year; the only people the model ranks |
+| **Positive / hit** | A prospect who actually crosses $1,200 the following year |
+| **Base rate** | The share of prospects who are hits; about 1 in 2,000 here, so random picking almost never works |
+| **PR-AUC** | One number for how well a ranking puts hits near the top, tuned for rare events. Higher is better; random picking scores the base rate |
+| **ROC-AUC** | The chance that a random hit is ranked above a random non-hit. 0.5 is chance, 1.0 is perfect; it looks flattering on rare events so we lean on PR-AUC |
+| **Top-k capture** | How many real hits are inside the first k people of the ranked list, the number an officer team cares about |
+| **Holdout** | The final year (FY2026) kept untouched until the end, our honest test |
+
+# Business and analytic problem
+
+## The business problem
+
+PBS Utah faces a **$2 million a year budget gap** and is looking for new funding. Its **major donors** (people giving **$1,200 or more per year**) are about 1% of the donor file but bring in about 19% of revenue. They are usually long-time givers, they often give through **donor-advised funds (DAFs)** or IRA distributions, and they need hands-on stewardship from a small team of Major Gifts officers.
+
+University resources can already flag major-gift prospects at the $25,000 level and above. The open question from the sponsor is:
+
+> Can we use the data we already have to identify **prospective major donors** at the low-to-mid level ($15,000? $5,000? $2,000? $1,200?) to flesh out the Major Gifts program and bring in additional revenue?
+
+The sponsor's picture of success is a **dashboard table of the most promising prospects, by giving level**, from a model that can find a **rare event in an imbalanced data set** and do better than simple chance.
+
+## The analytic problem
+
+This is a **supervised binary classification** problem with a very rare positive class:
+
+- **Unit of analysis:** one individual constituent in one fiscal year (a "person-year"). Spouse information is used as a feature, and household results are discussed at the end.
+- **Prospect universe:** individuals who have given at least once through the end of fiscal year *t* but were **not already major donors** in year *t* (credited giving under $1,200).
+- **Target:** `y = 1` if the person's **credited giving in fiscal year t + 1 is at least $1,200**. Credited giving is payments plus soft credits (see below).
+- **Predictors:** only information known at the end of year *t*.
+- **Output:** a score for every prospect, so Major Gifts officers can work down a ranked list.
+
+**Why soft credits count.** DAF and sponsor gifts are paid by an organization but credited to the person as a *soft credit*. The data dictionary counts them as that person's giving, and the sponsor says major donors often give this way. This turns out to be the most important fact in the data (Section 3).
+
+**Success measures.** Because positives are about 1 in 2,000, accuracy is meaningless (predicting "no" for everyone is 99.95% accurate). We use ranking measures that match how a fundraiser works down a list:
+
+- **PR-AUC** (average precision): how concentrated the true prospects are near the top of the list. The random baseline equals the base rate (about 0.0005).
+- **ROC-AUC**: how well the model ranks a random positive above a random negative.
+- **Top-k capture**: of the people who really became major donors, how many were among the top *k* people we flagged (k = 100, 500, 1,000)? A Major Gifts officer's portfolio is about 125 people, and PBS Utah has 8 portfolios.
+
+# Data and preparation
+
+The ten data files are the same as in our exploratory analysis. We reuse its main decisions: fiscal years run July–June, organizations and empty records are dropped, legacy household payments are split out **per person only for history features** and never summed as revenue, and snapshot fields that were updated after the gifts (sustainer flag, giving group, lifetime giving, major-donor class) are **not used**.
+
+```{r load}
+con    <- rd("constituents_w_memberships.csv"); setnames(con, clean_names(names(con)))
+unite  <- rd("unite_payments.csv",
+             select = c("donor_id", "credit_date", "payment_amount", "pledge_gift_type", "gift_type", "tender_type"))
+legacy <- rd("team_approach_legacy_payments.csv",
+             select = c("gift_date", "payment_amount", "gift_kind", paste0("constituent_id_", 1:7)),
+             colClasses = list(character = paste0("constituent_id_", 1:7)))
+cm     <- rd("campaign_members.csv", select = c("constituent_id", "marketing_code", "responded", "campaign_start_date"))
+codes  <- rd("campaign_codes.csv"); setnames(codes, clean_names(names(codes)))
+pv     <- rd("passport_viewing.csv")
+soft   <- rd("soft_credits.csv"); setnames(soft, clean_names(names(soft)))
+port   <- rd("officer_portfolios.csv")
+cult   <- rd("cultivation.csv")
+
+# individuals only: drop organizations and empty constituent records
+con <- con[!(is.na(gender) & is.na(age)) & constituent_type != "Organization"]
+```
+
+## Credited giving per person per year
+
+We build one table of **annual giving per person**, from three sources: current-system payments (Unite, FY2021–26), legacy payments (FY1998–2020, one row can name up to 7 household members), and soft credits.
+
+```{r annual-giving}
+# --- current system (Unite): keep real person IDs and positive payments
+unite[, credit_date := as.IDate(credit_date)]; unite[, fy := fy_of(credit_date)]
+u <- unite[grepl("^S\\d", donor_id) & payment_amount > 0]
+g_unite <- u[, .(cid = donor_id, fy, amt = payment_amount, recurring = pledge_gift_type == "Recurring")]
+
+# --- legacy: split each household gift to every listed member (history features only, never revenue)
+legacy[, gift_date := as.IDate(gift_date)]; legacy[, fy := fy_of(gift_date)]
+id_cols <- paste0("constituent_id_", 1:7)
+g_leg <- melt(legacy[, c(id_cols, "fy", "payment_amount", "gift_kind"), with = FALSE],
+              measure.vars = id_cols, value.name = "cid", na.rm = TRUE)[
+  , .(cid, fy, amt = payment_amount, recurring = gift_kind == "Sustaining")]
+
+ann_pay <- rbind(g_unite, g_leg)[, .(pay = sum(amt), recurring = any(recurring)), by = .(cid, fy)]
+
+# --- soft credits (DAF and other sponsors): credited to the person, not extra revenue
+soft[, fy := fy_of(as.IDate(credit_date))]
+ann_soft <- soft[, .(soft = sum(credit_amount), n_soft = .N, daf = any(hard_credit_org_type == "DAF Sponsor")),
+                 by = .(cid = soft_credit_constituent_id, fy)]
+
+ann <- merge(ann_pay, ann_soft, by = c("cid", "fy"), all = TRUE)
+for (v in c("pay", "soft", "n_soft")) set(ann, which(is.na(ann[[v]])), v, 0)
+ann[is.na(recurring), recurring := FALSE]; ann[is.na(daf), daf := FALSE]
+ann[, (c("pay", "soft", "n_soft")) := lapply(.SD, as.numeric), .SDcols = c("pay", "soft", "n_soft")]
+ann[, amt := pay + soft]            # credited giving = payments + soft credits
+setkey(ann, cid, fy)
+MAJOR <- 1200                       # sponsor's major-donor threshold, dollars per fiscal year
+```
+
+## What makes a major donor? (the key data fact)
+
+**What this shows:** among all person-year totals of $1,200 or more since FY2021, how many reach that level from payments alone versus only after adding soft credits.
+
+```{r soft-fact}
+a21 <- ann[fy >= 2021 & cid %chin% con$constituent_id]
+major_py <- a21[amt >= MAJOR]
+data.table(
+  measure = c("Person-years at $1,200+ (credited giving)", "...reach $1,200 from payments alone",
+              "...need soft credits to reach $1,200", "Share of those dollars that are soft credits"),
+  value = c(comma(nrow(major_py)), comma(sum(major_py$pay >= MAJOR)), comma(sum(major_py$pay < MAJOR)),
+            pct(sum(major_py$soft) / sum(major_py$amt)))) |>
+  kable(caption = "Almost every major-donor year depends on soft credits")
+```
+
+`r pct(mean(major_py$pay < MAJOR), 0)` of major-donor years only exist because of soft credits. A payments-only target would miss nearly every major donor, which is why soft credits are part of the target here, as the data dictionary specifies: **soft credits must be in the target**.
+
+## Building the person-year panel
+
+For each fiscal year *t* from 2021 to 2025 we build one row per prospect with features measured **through the end of year *t*** and the target measured in year *t + 1*. FY2026 is the newest complete year, so the last panel (t = 2025) predicts FY2026 and becomes our final test.
+
+**Feature groups** (all computed only from data available at the end of year *t*):
+
+| Group | Examples | Why it could matter |
+|---|---|---|
+| Giving level | this year's, last year's and 2-years-ago credited giving, max of last 3 years, max year ever | people near the threshold are the natural prospects |
+| Soft credits and DAFs | soft credits this/last year, lifetime soft credits, number of soft-credit years, largest single soft credit, DAF flag, years since last | sponsor says major donors often use DAFs |
+| History | years given (last 5 and ever), tenure, lifetime giving, giving before 2021, years as a major donor, years since last major year | major donors are long-time givers; some are returning |
+| Payment behavior | recurring flag, annualized monthly rate, largest single payment, upgrades/downgrades/additional gifts, paid by check or wire | how people give |
+| Engagement | campaigns received and responded to, Passport titles and genres | engagement signals |
+| Demographics | age (shifted back to year *t*), Utah, married | weak signals in the EDA |
+| Household | spouse's giving, household giving this year and lifetime | couples may give as one unit |
+
+```{r build-panel}
+# --- helper tables built once ---
+cm[, campaign_start_date := as.IDate(campaign_start_date)]
+cm <- unique(cm[grepl("^S\\d", constituent_id)], by = c("constituent_id", "marketing_code", "campaign_start_date"))
+cm_fy <- cm[, .(n_sol = .N, n_resp = sum(responded)), by = .(cid = constituent_id, fy = fy_of(campaign_start_date))]
+pv_fy <- pv[, .(titles = sum(titles_viewed), genres = .N), by = .(cid = constituent_id, fy = fiscal_year)]
+
+# last monthly payment in each year, times 12 = annualized "run rate" of a monthly donor
+rr <- u[pledge_gift_type == "Recurring"][order(credit_date), .(runrate = last(payment_amount) * 12), by = .(cid = donor_id, fy)]
+tx <- u[, .(n_pay = .N, max_pay = max(payment_amount), n_upgrade = sum(gift_type == "Upgrade"),
+            n_downgrade = sum(gift_type == "Downgrade"), n_additional = sum(gift_type == "Additional"),
+            any_check = any(tender_type %in% c("Check", "Wire", "Cash"))), by = .(cid = donor_id, fy)]
+
+build_panel <- function(t) {
+  tt <- t                                   # plain copy: inside p[...] the name t is also a column
+  hist <- ann[fy <= t]                      # only years up to and including t
+  agg <- hist[, .(life = sum(amt), life_soft = sum(soft), n_soft_life = sum(n_soft), daf_ever = any(daf),
+                  first_fy = min(fy), last_fy = max(fy), n_years = .N, max_annual = max(amt),
+                  n_major_years = sum(amt >= MAJOR), life_pre21 = sum(amt[fy <= 2020]), yrs_pre21 = sum(fy <= 2020),
+                  n_years_5 = sum(fy > t - 5), n_soft_years = sum(soft > 0), max_soft = max(soft),
+                  soft3 = sum(soft[fy >= t - 2]), pay3 = sum(pay[fy >= t - 2]), max3 = max(c(0, amt[fy >= t - 2])),
+                  last_soft_fy = suppressWarnings(as.numeric(max(fy[soft > 0]))),
+                  last_major_fy = suppressWarnings(as.numeric(max(fy[amt >= MAJOR])))), by = cid]
+  agg[is.infinite(last_soft_fy), last_soft_fy := NA_real_]; agg[is.infinite(last_major_fy), last_major_fy := NA_real_]
+  p <- agg[life > 0]                                          # has given at least once
+  at <- function(y, col) ann[.(p$cid, y), on = .(cid, fy), get(col)]
+  p[, `:=`(t = t, amt_t = nafill(at(t, "amt"), fill = 0), pay_t = nafill(at(t, "pay"), fill = 0),
+           soft_t = nafill(at(t, "soft"), fill = 0), rec_t = fcoalesce(at(t, "recurring"), FALSE),
+           amt_t1 = nafill(at(t - 1, "amt"), fill = 0), amt_t2 = nafill(at(t - 2, "amt"), fill = 0),
+           soft_t1 = nafill(at(t - 1, "soft"), fill = 0),
+           amt_next = nafill(at(t + 1, "amt"), fill = 0))]     # amt_next is the target source, never a feature
+  p <- p[amt_t < MAJOR & cid %chin% con$constituent_id]       # prospects: individuals not already major in year t
+  p <- merge(p, rr[fy == t, .(cid, runrate)], by = "cid", all.x = TRUE)
+  p <- merge(p, tx[fy == t], by = "cid", all.x = TRUE)
+  p <- merge(p, cm_fy[fy == t, .(cid, n_sol_t = n_sol, n_resp_t = n_resp)], by = "cid", all.x = TRUE)
+  p <- merge(p, cm_fy[fy <= t, .(n_resp_cum = sum(n_resp), n_sol_cum = sum(n_sol)), by = cid], by = "cid", all.x = TRUE)
+  p <- merge(p, pv_fy[fy == t, .(cid, titles_t = titles, genres_t = genres)], by = "cid", all.x = TRUE)
+  p <- merge(p, pv_fy[fy == t - 1, .(cid, titles_t1 = titles)], by = "cid", all.x = TRUE)
+  p <- merge(p, con[, .(cid = constituent_id, age0 = age, address_state, marital_status, spouse = spouse_constituent_id)], by = "cid")
+  p[, `:=`(age_t = age0 - (2026L - t), utah = address_state == "UT", married = !is.na(marital_status), has_spouse = !is.na(spouse))]
+  p[, `:=`(sp_amt_t = nafill(ann[.(p$spouse, tt), on = .(cid, fy), amt], fill = 0),
+           sp_life = nafill(ann[fy <= tt][, .(l = sum(amt)), by = cid][.(p$spouse), on = "cid", l], fill = 0))]
+  for (v in c("runrate", "n_pay", "max_pay", "n_upgrade", "n_downgrade", "n_additional", "n_sol_t", "n_resp_t",
+              "n_resp_cum", "n_sol_cum", "titles_t", "genres_t", "titles_t1")) set(p, which(is.na(p[[v]])), v, 0)
+  p[is.na(any_check), any_check := FALSE]
+  p[, `:=`(hh_amt_t = amt_t + sp_amt_t, hh_life = life + sp_life, yrs_since_last = t - last_fy, tenure = t - first_fy,
+           yrs_since_soft = fifelse(is.na(last_soft_fy), 99, t - last_soft_fy),
+           yrs_since_major = fifelse(is.na(last_major_fy), 99, t - last_major_fy),
+           soft_share = life_soft / life, avg_soft = fifelse(n_soft_life > 0, life_soft / n_soft_life, 0),
+           trend = amt_t - amt_t1, ever_soft = life_soft > 0, ever_major = n_major_years > 0,
+           y = amt_next >= MAJOR, y2000 = amt_next >= 2000, y5000 = amt_next >= 5000)]
+  p
+}
+panel <- rbindlist(lapply(2021:2025, build_panel))
+panel_2026 <- build_panel(2026)                 # features through FY2026, used later to predict FY2027
+
+feats <- c("amt_t", "pay_t", "soft_t", "amt_t1", "amt_t2", "soft_t1", "life", "life_soft", "n_soft_life", "daf_ever",
+           "n_years", "max_annual", "n_major_years", "life_pre21", "yrs_pre21", "n_years_5", "max3", "rec_t", "runrate",
+           "n_pay", "max_pay", "n_upgrade", "n_downgrade", "n_additional", "any_check", "n_sol_t", "n_resp_t",
+           "n_resp_cum", "n_sol_cum", "titles_t", "genres_t", "titles_t1", "age_t", "utah", "married", "has_spouse",
+           "sp_amt_t", "sp_life", "hh_amt_t", "hh_life", "yrs_since_last", "tenure", "yrs_since_soft", "yrs_since_major",
+           "trend", "ever_soft", "ever_major", "n_soft_years", "max_soft", "soft3", "pay3", "soft_share", "avg_soft")
+for (d in list(panel, panel_2026)) {
+  for (v in feats) if (is.logical(d[[v]])) set(d, j = v, value = as.integer(d[[v]]))   # TRUE/FALSE -> 1/0
+  d[is.na(age_t), age_t := median(panel$age_t, na.rm = TRUE)]                             # impute missing age
+}
+```
+
+**What this shows:** the size of the problem. Each row of the table is one prediction year, with the number of prospects, how many became major donors the next year, and how many reached higher giving levels.
+
+```{r panel-summary}
+panel[, .(prospects = comma(.N), became_major = sum(y), rate = pct(mean(y), 3),
+          reached_2000 = sum(y2000), reached_5000 = sum(y5000),
+          first_time = sum(y & !ever_major), returning = sum(y & ever_major)),
+      by = .(predict_year = paste0("FY", t + 1))][order(predict_year)] |>
+  kable(caption = "New major donors are extremely rare: about 1 in 2,000 prospects")
+```
+
+```{r panel-chart, fig.height=4}
+ps <- panel[, .(first_time = sum(y & !ever_major), returning = sum(y & ever_major)), by = .(yr = paste0("FY", t + 1))]
+psl <- melt(ps, id.vars = "yr", variable.name = "type", value.name = "n")
+psl[, type := factor(type, c("returning", "first_time"), c("Returning major donor (gave $1,200+ before)", "First-time major donor"))]
+tot <- psl[, .(n = sum(n)), by = yr]
+ggplot(psl, aes(yr, n, fill = type)) + geom_col(width = 0.62) +
+  geom_text(aes(label = n), position = position_stack(vjust = 0.5), color = "white", fontface = "bold", size = 4) +
+  geom_text(data = tot, aes(yr, n, label = paste0(n, " total")), inherit.aes = FALSE, vjust = -0.5, fontface = "bold", color = pal["navy"]) +
+  scale_fill_manual(values = c(unname(pal["grey"]), unname(pal["blue"]))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Only 40 to 90 people a year cross the $1,200 line for the first time that year",
+       subtitle = "New major donors by fiscal year, split into returning and first-time", x = NULL, y = "New major donors")
+```
+
+**How to read it:** each bar is one year's *positives*, the people the model is supposed to find. The blue part is first-time major donors, the grey part is people who had been major donors before. **So what:** the target is tiny (under 100 people a year out of more than 100,000 prospects) and FY2026 is the biggest year so far. That is why we judge models on precision and capture instead of accuracy, and why every result carries wide error ranges.
+
+Only `r pct(sum(panel$y) / nrow(panel), 3)` of person-years are positive. Two things to note:
+
+- **Half the positives are returning major donors** (`r sum(panel$y & panel$ever_major)` of `r sum(panel$y)`): people who gave $1,200+ in an earlier year, dipped below it, and came back. The rest (`r sum(panel$y & !panel$ever_major)`) are first-time major donors, which is the harder and more valuable prospecting question. We report both.
+- **Higher levels are too rare to model.** Only `r sum(panel$y5000)` person-years reach $5,000, so we model the $1,200 level and check the $2,000 level at the end. $5,000 and above is a limitation, not something we can estimate reliably.
+
+**Coverage check.** The prospect universe leaves out people who have never given. How many new major donors does that miss?
+
+```{r coverage}
+cov <- rbindlist(lapply(2021:2025, function(yr) {
+  nm <- ann[fy == yr + 1 & amt >= MAJOR & cid %chin% con$constituent_id, cid]       # at $1,200+ next year
+  nm <- setdiff(nm, ann[fy == yr & amt >= MAJOR, cid])                             # ...but not already at $1,200+ this year
+  data.table(predict_year = paste0("FY", yr + 1), all_new_majors = length(nm), in_universe = panel[panel$t == yr, sum(y)])
+}))
+cov[, share_covered := pct(in_universe / all_new_majors, 0)]
+cov |> kable(caption = "Share of new major donors who were already in the donor file")
+```
+
+The universe contains nearly all new major donors. Almost everyone who becomes a major donor has given something before, so starting from the donor file is a safe choice.
+
+# Benchmark: what is the minimum to beat?
+
+A model is only useful if it beats what PBS Utah could do **without** a model. We use three benchmarks:
+
+1. **Random:** pick prospects at random. Expected PR-AUC equals the base rate.
+2. **Last year's giving:** rank everyone by their credited giving in year *t*. This is the "start with the biggest givers below the line" rule that a fundraiser would naturally use, and it is the **real bar to clear**.
+3. **Best of last 3 years:** rank by the highest giving year in the last 3.
+
+## Validation design
+
+Money and donors change over time, so we validate **forward in time** (never by random row splits, which would let the model peek at the future). This is a rolling-origin version of cross-validation:
+
+```{r folds}
+folds <- list(`CV fold 1` = list(train = 2021:2022, test = 2023),
+              `CV fold 2` = list(train = 2021:2023, test = 2024),
+              `Final holdout` = list(train = 2021:2024, test = 2025))
+data.table(fold = names(folds),
+           trains_on = sapply(folds, function(f) paste0("predictions made in FY", min(f$train) + 0, "-FY", max(f$train))),
+           tested_on = sapply(folds, function(f) paste0("what happened in FY", f$test + 1))) |>
+  kable(col.names = c("Fold", "Trains on (feature year)", "Tested on (outcome year)"),
+        caption = "Rolling-origin validation: always train on the past, test on the future")
+```
+
+- **CV folds 1 and 2** are used to compare models and tune settings.
+- **Final holdout** (outcome FY2026) is touched **once**, after the model is chosen, to give an honest estimate of future performance.
+- Spouses always sit in the same year, so a whole year is either in training or in test and a household is never split.
+
+```{r metrics}
+# ---- evaluation metrics (all rank-based, so they ignore the probability scale) ----
+roc_auc <- function(p, y) { r <- frank(p); n1 <- sum(y); (sum(r[y]) - n1 * (n1 + 1) / 2) / (n1 * (length(y) - n1)) }
+pr_auc  <- function(p, y) {                       # average precision: precision averaged at each true positive
+  o <- order(-p, seq_along(p)); y <- y[o]; tp <- cumsum(y); sum((tp / seq_along(y))[y]) / sum(y) }
+capture <- function(p, y, k) { o <- order(-p, seq_along(p)); sum(y[o][seq_len(k)]) }   # true positives in top k
+ev <- function(p, y) c(`ROC-AUC` = roc_auc(p, y), `PR-AUC` = pr_auc(p, y),
+                       `Top 100` = capture(p, y, 100), `Top 500` = capture(p, y, 500), `Top 1000` = capture(p, y, 1000),
+                       Positives = sum(y))
+
+split_fold <- function(f) list(tr = panel[t %in% f$train], te = panel[t == f$test])
+bench <- function(te) list(`Last year's giving` = te$amt_t + 1e-6 * te$life,     # tiny tie-breaker: lifetime giving
+                           `Best of last 3 years` = te$max3 + 1e-6 * te$life)
+bt <- rbindlist(lapply(names(folds), function(fn) {
+  te <- split_fold(folds[[fn]])$te
+  b <- lapply(bench(te), ev, y = te$y)
+  rate <- mean(te$y)
+  rand <- c(`ROC-AUC` = 0.5, `PR-AUC` = rate, `Top 100` = 100 * rate, `Top 500` = 500 * rate, `Top 1000` = 1000 * rate, Positives = sum(te$y))
+  data.table(fold = fn, benchmark = c("Random (expected)", names(b)), do.call(rbind, c(list(rand), b)))
+}))
+bt[, (c("ROC-AUC", "PR-AUC")) := lapply(.SD, round, 3), .SDcols = c("ROC-AUC", "PR-AUC")]
+bt[, (c("Top 100", "Top 500", "Top 1000")) := lapply(.SD, round, 1), .SDcols = c("Top 100", "Top 500", "Top 1000")]
+bt |> kable(caption = "Benchmarks on each fold (Top k = true new major donors found in the top k of the list)")
+hb <- bt[fold == "Final holdout" & benchmark == "Last year's giving"]
+```
+
+**What this shows:** how well each simple rule ranks future major donors. "Top 500" is the number of true new major donors among the 500 people ranked highest.
+
+Random picking is hopeless (a list of 500 finds well under one major donor). **Ranking by last year's giving is a surprisingly strong benchmark**: in the final holdout, its top 500 captures `r round(hb[["Top 500"]])` of `r hb$Positives` new major donors. That is the minimum threshold: **a useful model must beat last year's giving**, because that rule is free.
+
+# Candidate models
+
+We try four model types of increasing flexibility, so we can see what extra complexity buys:
+
+| Model | What it is | Strengths | Weaknesses |
+|---|---|---|---|
+| **Logistic regression** | a weighted sum of a few log-scaled features | simple, stable with few positives, easy to explain | cannot find interactions on its own |
+| **Decision tree** | a short set of if/then rules | very readable | unstable, usually weak when positives are rare |
+| **Random forest** | many trees averaged | handles nonlinearity and interactions | slower, harder to explain |
+| **Gradient boosting (XGBoost)** | trees built one after another, each fixing the last one's errors | usually the most accurate on tabular data | needs tuning, can overfit rare events |
+
+Finally we test a **rank-average ensemble** of the three best models, which often helps when single models are noisy.
+
+**Handling the imbalance.** With about 1 positive in 2,000, we train the random forest on all positives plus a sample of 25 negatives per positive (downsampling), the tree with equal class priors, and XGBoost on all rows. Evaluation always uses the full, untouched test year.
+
+```{r model-functions}
+# one logistic-regression feature set: log-scaled dollars plus a handful of flags
+glm_x <- function(d) d[, .(la = log1p(amt_t), la1 = log1p(amt_t1), ls = log1p(soft_t), ll = log1p(life), es = ever_soft,
+                           daf = daf_ever, ny5 = n_years_5, rec = rec_t, lrr = log1p(runrate), lhh = log1p(hh_amt_t),
+                           em = ever_major, age = age_t, ysl = yrs_since_last, lmp = log1p(max_pay),
+                           lsl = log1p(life_soft), lmax = log1p(max_annual), chk = any_check, lsm = log1p(max_soft),
+                           nsy = n_soft_years)]
+xmat <- function(d) as.matrix(d[, ..feats])
+
+fit_glm  <- function(tr) glm(y ~ ., binomial, cbind(y = tr$y, glm_x(tr)))
+pred_glm <- function(m, d) predict(m, glm_x(d), type = "response")
+
+fit_tree  <- function(tr) rpart(factor(y) ~ ., data = cbind(y = tr$y, tr[, ..feats]), method = "class",
+                                parms = list(prior = c(.5, .5)), control = rpart.control(cp = 0.002, maxdepth = 5, minbucket = 30))
+pred_tree <- function(m, d) predict(m, d[, ..feats], type = "prob")[, 2]
+
+fit_rf <- function(tr, mtry = 7, min_node = 10, seed = 3) {
+  set.seed(seed)
+  pos <- tr[y == TRUE]; neg <- tr[y == FALSE][sample(.N, min(.N, 25 * nrow(pos)))]     # downsample negatives
+  s <- rbind(pos, neg)
+  ranger(x = s[, ..feats], y = factor(s$y), num.trees = 500, mtry = mtry, min.node.size = min_node,
+         probability = TRUE, seed = seed, num.threads = 2)
+}
+pred_rf <- function(m, d) predict(m, d[, ..feats])$predictions[, "TRUE"]
+
+fit_xgb <- function(tr, depth = 3, mcw = 20, spw = 1, nrounds = 200, eta = 0.05, target = "y", seed = 11) {
+  set.seed(seed)
+  xgb.train(params = list(objective = "binary:logistic", eval_metric = "aucpr", tree_method = "hist", nthread = 2,
+                          max_depth = depth, eta = eta, subsample = 0.8, colsample_bytree = 0.8,
+                          min_child_weight = mcw, scale_pos_weight = spw),
+            data = xgb.DMatrix(xmat(tr), label = as.numeric(tr[[target]])), nrounds = nrounds, verbose = 0)
+}
+pred_xgb <- function(m, d, nrounds = NULL) {
+  # use only the first `nrounds` trees (lets us score 100/200/300 rounds from one fitted model)
+  if (is.null(nrounds) || nrounds >= xgb.get.num.boosted.rounds(m)) as.numeric(predict(m, xgb.DMatrix(xmat(d))))
+  else as.numeric(predict(m, xgb.DMatrix(xmat(d)), iterationrange = c(1, nrounds + 1)))
+}
+rank_avg <- function(...) Reduce(`+`, lapply(list(...), function(s) frank(s) / length(s))) / length(list(...))
+```
+
+## Hyperparameter tuning
+
+We tune the two flexible models on **CV folds 1 and 2 only** (the final holdout stays untouched). The criterion is the average PR-AUC across the two folds, with the average top-500 capture as a tie-breaker.
+
+**What this shows:** each row is one setting we tried. For XGBoost: `depth` is how complex each tree is, `min_child_weight` stops tiny groups from creating rules, `pos_weight` upweights the rare class, and `rounds` is how many trees we add.
+
+```{r tune-xgb}
+grid <- CJ(depth = c(2, 3, 4), mcw = c(5, 20), spw = c(1, 50))
+tune_xgb <- rbindlist(lapply(seq_len(nrow(grid)), function(i) {
+  g <- grid[i]
+  res <- rbindlist(lapply(c("CV fold 1", "CV fold 2"), function(fn) {
+    s <- split_fold(folds[[fn]])
+    m <- fit_xgb(s$tr, depth = g$depth, mcw = g$mcw, spw = g$spw, nrounds = 300)
+    rbindlist(lapply(c(100, 200, 300), function(nr) {
+      e <- ev(pred_xgb(m, s$te, nr), s$te$y)
+      data.table(rounds = nr, pr = e["PR-AUC"], top500 = e["Top 500"])
+    }))
+  }))
+  res[, .(pr_auc = mean(pr), top500 = mean(top500)), by = rounds][, `:=`(depth = g$depth, min_child_weight = g$mcw, pos_weight = g$spw)]
+}))
+setorder(tune_xgb, -pr_auc, -top500)
+best_xgb <- tune_xgb[1]
+tune_xgb[1:8, .(depth, min_child_weight, pos_weight, rounds, `mean PR-AUC` = round(pr_auc, 3), `mean top-500` = round(top500, 1))] |>
+  kable(caption = "XGBoost: best 8 of 36 settings (average over CV folds 1 and 2)")
+```
+
+```{r tune-rf}
+rf_grid <- CJ(mtry = c(5, 10, 15), min_node = c(5, 20))
+tune_rf <- rbindlist(lapply(seq_len(nrow(rf_grid)), function(i) {
+  g <- rf_grid[i]
+  res <- rbindlist(lapply(c("CV fold 1", "CV fold 2"), function(fn) {
+    s <- split_fold(folds[[fn]]); e <- ev(pred_rf(fit_rf(s$tr, g$mtry, g$min_node), s$te), s$te$y)
+    data.table(pr = e["PR-AUC"], top500 = e["Top 500"])
+  }))
+  data.table(mtry = g$mtry, min_node = g$min_node, pr_auc = mean(res$pr), top500 = mean(res$top500))
+}))
+setorder(tune_rf, -pr_auc, -top500)
+best_rf <- tune_rf[1]
+tune_rf[, .(mtry, `min node size` = min_node, `mean PR-AUC` = round(pr_auc, 3), `mean top-500` = round(top500, 1))] |>
+  kable(caption = "Random forest: settings tried (average over CV folds 1 and 2)")
+```
+
+We keep XGBoost with depth `r best_xgb$depth`, min child weight `r best_xgb$min_child_weight`, positive-class weight `r best_xgb$pos_weight` and `r best_xgb$rounds` rounds, and a random forest with `mtry = r best_rf$mtry` and minimum node size `r best_rf$min_node`. Settings that are close together give similar results, so the model is not overly sensitive to tuning.
+
+# Comparing models with cross-validation
+
+**What this shows:** one row per model. The last-year's-giving benchmark is in the table for comparison. The columns for CV folds 1 and 2 show how each model did on future years it did not train on; the average is what we use to pick the winner.
+
+```{r run-models}
+score_all <- function(tr, te) {
+  gm <- fit_glm(tr); tm <- fit_tree(tr)
+  rm <- fit_rf(tr, best_rf$mtry, best_rf$min_node)
+  xm <- fit_xgb(tr, best_xgb$depth, best_xgb$min_child_weight, best_xgb$pos_weight, best_xgb$rounds)
+  sc <- c(bench(te),
+          list(`Logistic regression` = pred_glm(gm, te), `Decision tree` = pred_tree(tm, te),
+               `Random forest` = pred_rf(rm, te), `XGBoost` = pred_xgb(xm, te)))
+  sc$`Ensemble (glm + RF + XGB)` <- rank_avg(sc$`Logistic regression`, sc$`Random forest`, sc$XGBoost)
+  list(scores = sc, models = list(glm = gm, tree = tm, rf = rm, xgb = xm))
+}
+cv_runs <- lapply(c("CV fold 1", "CV fold 2"), function(fn) {
+  s <- split_fold(folds[[fn]]); out <- score_all(s$tr, s$te); out$y <- s$te$y; out })
+names(cv_runs) <- c("CV fold 1", "CV fold 2")
+
+cv_tab <- rbindlist(lapply(names(cv_runs), function(fn) {
+  r <- cv_runs[[fn]]
+  data.table(fold = fn, model = names(r$scores), do.call(rbind, lapply(r$scores, ev, y = r$y)))
+}))
+cv_avg <- cv_tab[, .(`PR-AUC` = mean(`PR-AUC`), `ROC-AUC` = mean(`ROC-AUC`), `Top 500` = mean(`Top 500`), `Top 1000` = mean(`Top 1000`)), by = model]
+cv_wide <- dcast(cv_tab, model ~ fold, value.var = "PR-AUC")
+cv_out <- merge(cv_wide, cv_avg, by = "model")
+setorder(cv_out, -`PR-AUC`)
+cv_out[, .(Model = model, `PR-AUC fold 1` = round(`CV fold 1`, 3), `PR-AUC fold 2` = round(`CV fold 2`, 3),
+           `Mean PR-AUC` = round(`PR-AUC`, 3), `Mean ROC-AUC` = round(`ROC-AUC`, 3),
+           `Mean top-500` = round(`Top 500`, 1), `Mean top-1000` = round(`Top 1000`, 1))] |>
+  kable(caption = "Cross-validated performance (forward-in-time, CV folds 1 and 2)")
+models_only <- cv_out[!model %in% c("Last year's giving", "Best of last 3 years")]
+best_name <- models_only$model[1]
+bench_cv <- cv_out[model == "Last year's giving"][["PR-AUC"]]
+```
+
+```{r cv-chart, fig.height=4}
+cvp <- copy(cv_out)[, kind := fifelse(model %in% c("Last year's giving", "Best of last 3 years"), "Benchmark (free rule)", "Model")]
+cvp[, model := factor(model, cvp[order(`PR-AUC`)]$model)]
+ggplot(cvp, aes(`PR-AUC`, model, fill = kind)) + geom_col(width = 0.65) +
+  geom_text(aes(label = round(`PR-AUC`, 3)), hjust = -0.2, size = 4, color = pal["navy"]) +
+  scale_fill_manual(values = c(`Benchmark (free rule)` = unname(pal["orange"]), Model = unname(pal["blue"]))) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Cross-validation: XGBoost leads; the decision tree and \"best of 3 years\" fall below last year's giving",
+       subtitle = "Average PR-AUC over the two forward-in-time folds (higher is better; random picking is about 0.0005)",
+       x = "Mean PR-AUC across CV folds", y = NULL)
+```
+
+**How to read it:** each bar is a method's average PR-AUC over the two earlier years it was tested on. Blue bars are models, amber bars are the free benchmark rules. **So what:** this chart is how we chose XGBoost without ever touching FY2026. Bars close together mean the models are hard to tell apart on so few positives, which is why we also look at the holdout and its uncertainty below.
+
+The best model by cross-validated PR-AUC is **`r best_name`**. Ranking by last year's giving remains a tough benchmark (mean PR-AUC `r round(bench_cv, 3)`), and the improvement over it is clearest in the later fold, which has more training data. The decision tree is the weakest model, as expected for such a rare event: a handful of if/then rules cannot find the few thousand people near the threshold. Fold 1 trains on only two years (about 114 positives), so its estimates are noisy.
+
+# Final model: holdout results
+
+We now train the chosen models on all years before the holdout (feature years FY2021–FY2024, outcome through FY2025) and test **once** on feature year FY2025, predicting **FY2026**, which none of the earlier steps saw.
+
+```{r final-fit}
+sp <- split_fold(folds[["Final holdout"]])
+fin <- score_all(sp$tr, sp$te)
+y_te <- sp$te$y; y_tr <- sp$tr$y
+
+# in-sample scores (the same data the models were fit on)
+in_scores <- list(`Logistic regression` = pred_glm(fin$models$glm, sp$tr), `Decision tree` = pred_tree(fin$models$tree, sp$tr),
+                  `Random forest` = pred_rf(fin$models$rf, sp$tr), `XGBoost` = pred_xgb(fin$models$xgb, sp$tr))
+in_scores$`Ensemble (glm + RF + XGB)` <- rank_avg(in_scores$`Logistic regression`, in_scores$`Random forest`, in_scores$XGBoost)
+in_scores <- c(bench(sp$tr), in_scores)
+
+final_tab <- rbindlist(lapply(names(fin$scores), function(m) {
+  i <- ev(in_scores[[m]], y_tr); h <- ev(fin$scores[[m]], y_te)
+  data.table(Model = m, `In-sample PR-AUC` = i["PR-AUC"], `CV PR-AUC` = cv_avg[model == m, `PR-AUC`],
+             `Holdout PR-AUC` = h["PR-AUC"], `In-sample ROC-AUC` = i["ROC-AUC"], `Holdout ROC-AUC` = h["ROC-AUC"],
+             `Holdout top 100` = h["Top 100"], `Holdout top 500` = h["Top 500"], `Holdout top 1000` = h["Top 1000"])
+}))
+final_tab[, (names(final_tab)[-1]) := lapply(.SD, function(x) round(x, 3)), .SDcols = names(final_tab)[-1]]
+final_tab[, (c("Holdout top 100", "Holdout top 500", "Holdout top 1000")) := lapply(.SD, round, 0),
+          .SDcols = c("Holdout top 100", "Holdout top 500", "Holdout top 1000")]
+final_tab |> kable(caption = paste0("All performance metrics. The holdout has ", sum(y_te), " true new major donors among ",
+                                    comma(length(y_te)), " prospects (base rate ", pct(mean(y_te), 3), ")"))
+```
+
+**What this shows:** each model's performance in three ways. *In-sample* is performance on the data used to fit the model (always optimistic), *CV* is the average over the two earlier forward folds, and *Holdout* is the honest estimate on the untouched FY2026 outcome. Large gaps between in-sample and holdout mean overfitting.
+
+```{r overfit-chart, fig.height=4.4}
+of <- melt(final_tab[!Model %in% c("Last year's giving", "Best of last 3 years"),
+                     .(Model, `In-sample (training data)` = `In-sample PR-AUC`, `Cross-validation` = `CV PR-AUC`, `Holdout FY2026 (honest test)` = `Holdout PR-AUC`)],
+           id.vars = "Model", variable.name = "stage", value.name = "prauc")
+of[, Model := factor(Model, rev(unique(Model)))]
+bl <- final_tab[Model == "Last year's giving", `Holdout PR-AUC`]
+ggplot(of, aes(prauc, Model)) +
+  geom_vline(xintercept = bl, linetype = 2, color = pal["orange"], linewidth = 0.9) +
+  geom_line(aes(group = Model), color = "#cfd5e0", linewidth = 1.5) +
+  geom_point(aes(color = stage), size = 4.5) +
+  annotate("text", x = bl, y = Inf, label = "Last year's giving, holdout", vjust = 1.6, hjust = -0.05, color = "#b8651b", size = 3.6) +
+  scale_color_manual(values = c(unname(pal["coral"]), unname(pal["grey"]), unname(pal["blue"]))) +
+  labs(title = "Flexible models look great on training data and shrink on the honest test",
+       subtitle = "PR-AUC for each model at three stages; the longer the line, the more the model overfit",
+       x = "PR-AUC (higher is better)", y = NULL)
+```
+
+**How to read it:** each row is one model. The coral dot is its score on the data it learned from, the grey dot is its cross-validated score, and the blue dot is the FY2026 holdout, the number to trust. A long line from coral to blue means the model memorized its training data. The dashed amber line is the score of the free "last year's giving" rule on the same holdout. **So what:** the gap between coral and blue is the price of flexibility on a rare event. A blue dot to the right of the amber line is the only kind of improvement that matters for the business. Note that plain logistic regression also clears the amber line with almost no overfitting, so a simple model is a respectable fallback if interpretability matters more than the last bit of accuracy.
+
+```{r final-text}
+fb <- final_tab[Model == best_name]; fl <- final_tab[Model == "Last year's giving"]
+```
+
+For the chosen model (**`r best_name`**), PR-AUC is `r fb$"In-sample PR-AUC"` in-sample, `r fb$"CV PR-AUC"` in cross-validation and `r fb$"Holdout PR-AUC"` on the holdout, compared with `r fl$"Holdout PR-AUC"` for last year's giving and `r pct(mean(y_te), 3)` for random picking. Its top 500 contains `r fb$"Holdout top 500"` of the `r sum(y_te)` new major donors (benchmark: `r fl$"Holdout top 500"`). Flexible models such as XGBoost and the random forest show much higher in-sample than holdout scores, which is normal with so few positives, so the **holdout number is the one to trust**.
+
+## How certain are these results?
+
+With only `r sum(y_te)` positives in the holdout, the numbers could move a lot with a different draw of people. We bootstrap the holdout (resample prospects 500 times) to get a 95% range for the model's PR-AUC and for its **improvement over the benchmark**.
+
+```{r bootstrap}
+set.seed(42)
+sb <- fin$scores[[best_name]]; sl <- fin$scores[["Last year's giving"]]
+bs <- replicate(500, { i <- sample(length(y_te), replace = TRUE)
+  c(model = pr_auc(sb[i], y_te[i]), bench = pr_auc(sl[i], y_te[i]),
+    cap_model = capture(sb[i], y_te[i], 500), cap_bench = capture(sl[i], y_te[i], 500)) })
+ci <- function(x) paste0(round(quantile(x, .025), 3), " to ", round(quantile(x, .975), 3))
+data.table(measure = c("Model PR-AUC", "Benchmark PR-AUC", "Difference (model - benchmark)",
+                       "Top-500 captured: model", "Top-500 captured: benchmark", "Difference in top-500"),
+           estimate = c(round(pr_auc(sb, y_te), 3), round(pr_auc(sl, y_te), 3), round(pr_auc(sb, y_te) - pr_auc(sl, y_te), 3),
+                        capture(sb, y_te, 500), capture(sl, y_te, 500), capture(sb, y_te, 500) - capture(sl, y_te, 500)),
+           `95% range` = c(ci(bs["model", ]), ci(bs["bench", ]), ci(bs["model", ] - bs["bench", ]),
+                           paste0(quantile(bs["cap_model", ], .025), " to ", quantile(bs["cap_model", ], .975)),
+                           paste0(quantile(bs["cap_bench", ], .025), " to ", quantile(bs["cap_bench", ], .975)),
+                           paste0(quantile(bs["cap_model", ] - bs["cap_bench", ], .025), " to ",
+                                  quantile(bs["cap_model", ] - bs["cap_bench", ], .975)))) |>
+  kable(caption = "Bootstrap uncertainty on the FY2026 holdout (500 resamples)")
+p_better <- mean(bs["model", ] > bs["bench", ])
+```
+
+The model beats the benchmark's PR-AUC in `r pct(p_better, 0)` of the resamples. The direction favors the model but the range is wide, which is the honest consequence of having under 100 positives to evaluate on.
+
+## Gains chart
+
+**What this shows:** how fast each method finds the future major donors as the list grows. The x-axis is how many people we contact (the top of the ranked list); the y-axis is the share of all FY2026 new major donors found. A curve that rises faster is better; the dashed line is random picking.
+
+```{r gains, fig.height=5}
+gain_df <- rbindlist(lapply(c(best_name, "Last year's giving"), function(m) {
+  o <- order(-fin$scores[[m]], seq_along(y_te)); k <- seq(0, 3000, 25)
+  data.table(method = ifelse(m == best_name, paste0("Model: ", m), m), list_size = k, found = sapply(k, function(i) sum(y_te[o][seq_len(i)])) / sum(y_te))
+}))
+pts <- gain_df[list_size %in% c(125, 500, 1000)]
+# label the higher curve above its point and the lower one below; where they tie (125 people) show a single label
+pts[, top := found == max(found), by = list_size]
+pts[, vj := ifelse(top, -1.1, 2.1)]
+lab <- pts[!(duplicated(list_size) & found == max(found)), ]
+lab <- copy(pts)[, tie := uniqueN(found) == 1, by = list_size][!(tie & !grepl("^Model", method))]
+lab[, hj := 0]
+cols <- setNames(c(unname(pal["blue"]), unname(pal["orange"])), c(paste0("Model: ", best_name), "Last year's giving"))
+ggplot(gain_df, aes(list_size, found, color = method)) +
+  geom_vline(xintercept = c(125, 500, 1000), linetype = 3, color = "#c3cad6") +
+  geom_abline(slope = 1 / length(y_te), intercept = 0, linetype = 2, color = pal["grey"]) +
+  geom_line(linewidth = 1.6) +
+  geom_point(data = pts, size = 3.5) +
+  geom_text(data = lab, aes(label = percent(found, accuracy = 1), vjust = vj, hjust = 0.5 + hj), fontface = "bold", size = 3.6, show.legend = FALSE) +
+  annotate("text", x = c(125, 500, 1000), y = 0.12, label = c("1 officer\nportfolio", "4 portfolios", "8 portfolios"), size = 3.3, hjust = -0.08, color = "#5b6475") +
+  annotate("text", x = 2700, y = 0.06, label = "random picking", color = pal["grey"], size = 3.4) +
+  scale_color_manual(values = cols) +
+  scale_y_continuous(labels = percent, limits = c(0, 1), expand = expansion(mult = c(0, 0.02))) + scale_x_continuous(labels = comma) +
+  labs(title = "The model is ahead for the first few hundred contacts; by 1,000 the two rules converge",
+       subtitle = paste0("Share of FY2026 new major donors found by number of people contacted (", comma(length(y_te)), " prospects, ", sum(y_te), " new major donors)"),
+       x = "People contacted (top of the ranked list)", y = "Share of new major donors found")
+```
+
+**How to read it (a "gains chart"):** imagine officers call people in order down the list. The x-axis is how many people they call; the y-axis is the share of all the year's new major donors who were on the calls. The dotted vertical lines mark one, four and eight officer portfolios of 125 people. The grey dashed line is what random calling would achieve, which is almost zero. **So what:** both rules are enormously better than random. The model is clearly ahead around 200 to 500 contacts, then the free rule catches up near 1,000, and the model pulls ahead again for the hard-to-find people beyond that. The gain is real but modest, which is exactly how we describe it in the results.
+
+## What drives the model?
+
+**What this shows:** which features XGBoost relied on most. "Gain" measures how much each feature improved the model's splits, summed over all trees. Longer bar = more important. This shows association, not cause.
+
+```{r importance, fig.height=5}
+nice <- c(amt_t = "Giving this year", pay_t = "Payments this year", soft_t = "Soft credits this year", amt_t1 = "Giving last year",
+          amt_t2 = "Giving 2 years ago", soft_t1 = "Soft credits last year", life = "Lifetime giving", life_soft = "Lifetime soft credits",
+          n_soft_life = "# soft credits ever", daf_ever = "Ever had a DAF credit", n_years = "Years given", max_annual = "Largest giving year",
+          n_major_years = "# years at $1,200+", life_pre21 = "Giving before 2021", yrs_pre21 = "Years given before 2021",
+          n_years_5 = "Years given (last 5)", max3 = "Best year of last 3", rec_t = "Recurring donor", runrate = "Monthly rate x 12",
+          n_pay = "# payments this year", max_pay = "Largest payment this year", n_upgrade = "# upgrades", n_downgrade = "# downgrades",
+          n_additional = "# additional gifts", any_check = "Paid by check/wire", n_sol_t = "Campaigns this year", n_resp_t = "Campaign responses this year",
+          n_resp_cum = "Campaign responses ever", n_sol_cum = "Campaigns ever", titles_t = "Passport titles this year", genres_t = "Passport genres",
+          titles_t1 = "Passport titles last year", age_t = "Age", utah = "Lives in Utah", married = "Married", has_spouse = "Has spouse on file",
+          sp_amt_t = "Spouse giving this year", sp_life = "Spouse lifetime giving", hh_amt_t = "Household giving this year",
+          hh_life = "Household lifetime giving", yrs_since_last = "Years since last gift", tenure = "Years since first gift",
+          yrs_since_soft = "Years since soft credit", yrs_since_major = "Years since $1,200+ year", trend = "Change from last year",
+          ever_soft = "Ever had a soft credit", ever_major = "Ever a major donor", n_soft_years = "# years with soft credits",
+          max_soft = "Largest soft-credit year", soft3 = "Soft credits (last 3 yrs)", pay3 = "Payments (last 3 yrs)",
+          soft_share = "Soft credits as share of lifetime", avg_soft = "Average soft credit")
+imp <- xgb.importance(model = fin$models$xgb)[order(-Gain)][1:15]
+imp[, label := factor(nice[Feature], rev(nice[Feature]))]
+grp <- function(f) fcase(grepl("^yrs|tenure|n_years|n_major|ever_major", f), "Tenure and history",
+                         grepl("soft|daf", f), "Soft credits and DAF",
+                         grepl("^sp_|^hh_", f), "Spouse and household",
+                         grepl("sol|resp|titles|genres", f), "Campaigns and Passport",
+                         grepl("age|utah|married", f), "Demographics",
+                         default = "Giving level and lifetime")
+imp[, group := grp(Feature)]
+imp[, label := factor(nice[Feature], rev(nice[Feature]))]
+gcols <- c(`Giving level and lifetime` = unname(pal["navy"]), `Soft credits and DAF` = unname(pal["blue"]), `Tenure and history` = unname(pal["gold"]),
+           `Spouse and household` = unname(pal["aqua"]), `Campaigns and Passport` = unname(pal["coral"]), Demographics = unname(pal["grey"]))
+ggplot(imp, aes(Gain, label, fill = group)) + geom_col(width = 0.7) +
+  geom_text(aes(label = percent(Gain, accuracy = 0.1)), hjust = -0.15, size = 3.4, color = "#3d4455") +
+  scale_fill_manual(values = gcols) + scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.12))) +
+  guides(fill = guide_legend(nrow = 2)) +
+  labs(title = "Giving level and credited-giving history drive the model's rankings",
+       subtitle = "Share of total model gain by feature (top 15, XGBoost trained on FY2021 to FY2024)", x = "Share of model gain", y = NULL)
+```
+
+**How to read it:** each bar is one feature, colored by what kind of information it is, and its length is the share of the model's total improvement that came from splitting on it. **So what:** the model is mostly reading *how much* a person gives and *how recently and how often* they gave, with soft-credit and DAF history as the second big family. It is not discovering a hidden demographic signal. The top features are the **level and history of credited giving**, including soft credits. Campaign and Passport features contribute little, which matches the EDA conclusion that engagement adds little once giving history is known.
+
+# Business validation
+
+A model is only useful if it works for the people who will act on it. We check the FY2026 holdout from the Major Gifts officers' point of view.
+
+**What this shows:** if PBS Utah contacted the top *k* prospects from each method, how many of the FY2026 new major donors would be in the list, what share of the lists were hits ("precision"), and how much FY2026 giving those hits represent.
+
+```{r business-table}
+biz <- function(sc, k) {
+  o <- order(-sc, seq_along(sc))[seq_len(k)]
+  data.table(found = sum(y_te[o]), precision = mean(y_te[o]), share_of_all = sum(y_te[o]) / sum(y_te),
+             dollars = sum(sp$te$amt_next[o][y_te[o]]))
+}
+bz <- rbindlist(lapply(c(125, 500, 1000), function(k) {
+  m <- biz(fin$scores[[best_name]], k); b <- biz(fin$scores[["Last year's giving"]], k)
+  data.table(`List size` = k, `Model: found` = m$found, `Benchmark: found` = b$found,
+             `Random: expected` = round(k * mean(y_te), 2), `Model precision` = pct(m$precision, 1),
+             `Model: share of all new majors` = pct(m$share_of_all, 0),
+             `Model: FY26 giving from hits` = dollar(m$dollars, accuracy = 1), `Benchmark: FY26 giving from hits` = dollar(b$dollars, accuracy = 1))
+}))
+bz |> kable(caption = paste0("What a list of the top k prospects would have found in FY2026 (", sum(y_te), " new major donors in total)"))
+b1000 <- bz[bz[["List size"]] == 1000]
+prec_x <- round(biz(fin$scores[[best_name]], 1000)$precision / mean(y_te))
+```
+
+An officer portfolio is 125 people. In the top 1,000 (eight portfolios), the model finds `r b1000[["Model: found"]]` of the `r sum(y_te)` new major donors, versus `r b1000[["Benchmark: found"]]` for the benchmark, while random picking would find `r b1000[["Random: expected"]]`. The share of hits in a list (precision) is far above the base rate: `r b1000[["Model precision"]]` versus `r pct(mean(y_te), 3)`, an improvement of about **`r prec_x`×** over chance.
+
+```{r biz-chart, fig.height=4.4}
+ks <- c(125, 500, 1000); klab <- paste0("Top ", comma(ks))
+bzl <- rbindlist(lapply(ks, function(k) data.table(k = factor(paste0("Top ", comma(k)), klab),
+  method = c("Model", "Last year's giving", "Random picking"),
+  found = c(biz(fin$scores[[best_name]], k)$found, biz(fin$scores[["Last year's giving"]], k)$found, k * mean(y_te)))))
+bzl[, method := factor(method, c("Model", "Last year's giving", "Random picking"))]
+ggplot(bzl, aes(k, found, fill = method)) + geom_col(position = position_dodge(0.78), width = 0.72) +
+  geom_text(aes(label = ifelse(method == "Random picking", sprintf("%.1f", found), found)), position = position_dodge(0.78), vjust = -0.5, size = 3.8, fontface = "bold") +
+  geom_hline(yintercept = sum(y_te), linetype = 2, color = pal["navy"]) +
+  annotate("text", x = 0.55, y = sum(y_te), label = paste0("all ", sum(y_te), " new major donors"), vjust = -0.6, hjust = 0, size = 3.5, color = pal["navy"]) +
+  scale_fill_manual(values = c(Model = unname(pal["blue"]), `Last year's giving` = unname(pal["orange"]), `Random picking` = unname(pal["grey"]))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Lists of 125, 500 and 1,000 people: how many real new major donors each one contains",
+       subtitle = "FY2026 holdout, counts of true new major donors found", x = NULL, y = "New major donors found")
+```
+
+**How to read it:** each group of bars is a list size an officer team could work: one portfolio (125), four (500) and eight (1,000). The bar height is how many of the year's real new major donors were on that list. **So what:** a list of 125 chosen by either rule beats random by a factor of several hundred. The model's advantage over last year's giving is largest at the 500 mark, which is a realistic size for a team of four officers.
+
+## First-time versus returning major donors
+
+Half of all positives are returning major donors, who Major Gifts already knows. The sponsor's real interest is the **first-time** prospect, so we check both groups separately.
+
+```{r first-time}
+ft <- sp$te$ever_major == 0
+seg_tab <- rbindlist(lapply(c("Returning major donors", "First-time major donors"), function(g) {
+  idx <- if (g == "First-time major donors") ft else !ft
+  m <- ev(fin$scores[[best_name]][idx], y_te[idx]); b <- ev(fin$scores[["Last year's giving"]][idx], y_te[idx])
+  data.table(segment = g, prospects = comma(sum(idx)), new_major_donors = sum(y_te[idx]),
+             `Model PR-AUC` = round(m["PR-AUC"], 3), `Benchmark PR-AUC` = round(b["PR-AUC"], 3),
+             `Model ROC-AUC` = round(m["ROC-AUC"], 3), `Benchmark ROC-AUC` = round(b["ROC-AUC"], 3))
+}))
+seg_tab |> kable(caption = "Model versus benchmark within each segment (FY2026 holdout)")
+top1000 <- order(-fin$scores[[best_name]], seq_along(y_te))[1:1000]
+```
+
+The returning group is easy to rank (few people, high conversion). The **first-time group is where the model matters most**: its top-1,000 list (overall) contains `r sum(y_te[top1000] & ft[top1000])` first-time major donors out of `r sum(y_te[ft])`.
+
+```{r seg-chart, fig.height=3.8}
+seg_f <- data.table(segment = c("Returning major donors", "First-time major donors"),
+                    `All new major donors` = c(sum(y_te[!ft]), sum(y_te[ft])),
+                    `Found in the top 1,000` = c(sum(y_te[top1000] & !ft[top1000]), sum(y_te[top1000] & ft[top1000])))
+sl2 <- melt(seg_f, id.vars = "segment", variable.name = "what", value.name = "n")
+ggplot(sl2, aes(segment, n, fill = what)) + geom_col(position = position_dodge(0.75), width = 0.68) +
+  geom_text(aes(label = n), position = position_dodge(0.75), vjust = -0.5, fontface = "bold", size = 4) +
+  scale_fill_manual(values = c(unname(pal["grey"]), unname(pal["blue"]))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "The top 1,000 catches nearly every returning donor but only about half of first-time donors",
+       subtitle = "FY2026 new major donors by segment, and how many the model's top 1,000 contained", x = NULL, y = "New major donors")
+```
+
+**How to read it:** the grey bar is everyone who became a major donor in the segment; the blue bar is how many of them were inside the model's top 1,000. **So what:** this is the split that matters for strategy. Returning donors are easy because officers already know them. The first-time bars show how much *new* money the list can surface, which is the sponsor's real prospecting question.
+
+## Higher giving levels
+
+The sponsor also asked about $2,000, $5,000 and higher. We cannot train separate models for those (too few events), but we can check how well the **$1,200 model's list** also finds people who went on to give more.
+
+```{r tiers}
+tier_tab <- rbindlist(lapply(c(1200, 2000, 5000), function(th) {
+  hit <- sp$te$amt_next >= th
+  data.table(level = paste0("$", comma(th), "+"), events_in_FY26 = sum(hit),
+             `in model's top 1,000` = sum(hit[top1000]), `share found` = pct(sum(hit[top1000]) / sum(hit), 0))
+}))
+tier_tab |> kable(caption = "People who gave at higher levels in FY2026, and how many the $1,200 model's top 1,000 found")
+```
+
+The same list also finds most of the larger gifts. Because the model ranks by overall likelihood of crossing $1,200, people it ranks highly are also the ones whose giving is lumpy and large.
+
+```{r tier-chart, fig.height=3.8}
+tl <- melt(tier_tab[, .(level, `Reached this level in FY2026` = events_in_FY26, `Found in the model's top 1,000` = `in model's top 1,000`)],
+           id.vars = "level", variable.name = "what", value.name = "n")
+tl[, level := factor(level, tier_tab$level)]
+ggplot(tl, aes(level, n, fill = what)) + geom_col(position = position_dodge(0.75), width = 0.68) +
+  geom_text(aes(label = n), position = position_dodge(0.75), vjust = -0.5, fontface = "bold", size = 4) +
+  scale_fill_manual(values = c(unname(pal["grey"]), unname(pal["blue"]))) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "The same list also finds most of the larger gifts",
+       subtitle = "FY2026 new donors at each giving level, and how many the $1,200 model's top 1,000 contained", x = "Giving level next year", y = "People")
+```
+
+**How to read it:** same grey-and-blue idea as above, one pair of bars per giving level. **So what:** the sponsor's higher tiers are mostly a subset of the people who cross $1,200, so one ranked list serves all of them. The $5,000+ bars are tiny; treat them as an illustration, not a result.
+
+**$2,000 model.** As a check, we fit the same XGBoost settings with the $2,000 target and compare it with last year's giving on the FY2026 holdout.
+
+```{r model-2000}
+m2000 <- fit_xgb(sp$tr, best_xgb$depth, best_xgb$min_child_weight, best_xgb$pos_weight, best_xgb$rounds, target = "y2000")
+s2000 <- pred_xgb(m2000, sp$te)
+rbind(data.table(method = "XGBoost, $2,000 target", t(round(ev(s2000, sp$te$y2000), 3))),
+      data.table(method = "Last year's giving", t(round(ev(sp$te$amt_t + 1e-6 * sp$te$life, sp$te$y2000), 3)))) |>
+  kable(caption = "$2,000+ target on the FY2026 holdout (top-k counts are true $2,000+ donors found)")
+```
+
+With only `r sum(sp$te$y2000)` such events in the holdout, we treat this as supporting evidence only, not a separate product.
+
+## Are the prospects already assigned to an officer?
+
+**What this shows:** among the top 1,000 prospects, how many were ever in an officer portfolio (the cultivation file covers FY2022 to FY2025). Prospects who are *not* in a portfolio are "whitespace" that Major Gifts is not working today.
+
+```{r whitespace}
+# the cultivation file covers FY2022-FY2025, so "in a portfolio" means selected for an officer portfolio in any of those years
+in_port_26 <- unique(cult[selected == TRUE, synthetic_id])
+top_ids <- sp$te$cid[top1000]
+data.table(group = c("Top 1,000 prospects (model)", "Top 1,000 hits (true new majors)"),
+           people = c(1000, sum(y_te[top1000])),
+           `ever in an officer portfolio` = c(sum(top_ids %chin% in_port_26), sum(top_ids[y_te[top1000]] %chin% in_port_26)),
+           `share not in a portfolio` = c(pct(mean(!(top_ids %chin% in_port_26)), 0),
+                                         pct(mean(!(top_ids[y_te[top1000]] %chin% in_port_26)), 0))) |>
+  kable(caption = "Whitespace: prospects never in an officer portfolio (FY2022 to FY2025)")
+```
+
+```{r whitespace-chart, fig.height=3.6}
+ws <- data.table(group = c("Everyone on the top-1,000 list", "The true new major donors on it"),
+                 `Ever in a portfolio` = c(sum(top_ids %chin% in_port_26), sum(top_ids[y_te[top1000]] %chin% in_port_26)),
+                 `Never in a portfolio` = c(sum(!(top_ids %chin% in_port_26)), sum(!(top_ids[y_te[top1000]] %chin% in_port_26))))
+wsl <- melt(ws, id.vars = "group", variable.name = "status", value.name = "n")
+wsl[, share := n / sum(n), by = group]
+wsl[, group := factor(group, rev(ws$group))]
+ggplot(wsl, aes(share, group, fill = status)) + geom_col(width = 0.6) +
+  geom_text(aes(label = ifelse(share < 0.08, n, paste0(n, " (", percent(share, accuracy = 1), ")"))), position = position_stack(vjust = 0.5), color = "white", fontface = "bold", size = 4) +
+  scale_fill_manual(values = c(unname(pal["navy"]), unname(pal["coral"]))) + scale_x_continuous(labels = percent, expand = c(0, 0)) +
+  labs(title = "Half the list is outside officer portfolios, but almost every true hit was already in one",
+       subtitle = "Portfolio membership (FY2022 to FY2025) of the model's top 1,000 and of the donors who actually converted", x = "Share of people", y = NULL)
+```
+
+About half of the model's top 1,000 (`r pct(mean(!(top_ids %chin% in_port_26)), 0)`) were never in an officer portfolio. But almost all of the people who **actually became** new major donors (`r sum(top_ids[y_te[top1000]] %chin% in_port_26)` of `r sum(y_te[top1000])`) had been in a portfolio at some point. This is expected: officers already select promising donors, and being selected is partly a result of the same giving history the model uses. It also means we **cannot show that whitespace prospects are where the next major donors come from**. The half of the list outside portfolios is an opportunity to test, not a proven one: assign some of them to officers and compare against a held-out group.
+
+# Patterns and ideas beyond the model
+
+The questions to ask of this data go beyond "who will give". These are the patterns we found while building the model, each with the evidence behind it. We also list what we tested that **does not** help, so nobody spends time on those again.
+
+## 1. Soft credits are the major-donor channel
+
+```{r pat-soft}
+p1 <- panel[, .(prospects = comma(.N), became_major = sum(y), rate = mean(y)),
+            by = .(group = fcase(daf_ever == 1, "Ever had a DAF credit", ever_soft == 1, "Had other soft credits", default = "No soft credits ever"))]
+p1[, group := factor(group, c("No soft credits ever", "Had other soft credits", "Ever had a DAF credit"))]
+ggplot(p1, aes(group, rate, fill = group)) + geom_col(width = 0.6, show.legend = FALSE) +
+  scale_fill_manual(values = c(unname(pal["grey"]), unname(pal["aqua"]), unname(pal["blue"]))) +
+  geom_text(aes(label = paste0(pct(rate, 2), "\n(", became_major, " of ", prospects, ")")), vjust = -0.2, size = 3.2) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.25))) +
+  labs(title = "People with a DAF or soft-credit history are far more likely to become major donors",
+       subtitle = "Share of prospects who gave $1,200+ the next year, by soft-credit history (FY2021 to FY2025 pooled)",
+       x = NULL, y = "Became a major donor next year")
+```
+
+**What this shows:** the share of prospects who became major donors next year, split by whether they have a soft-credit history. People who have ever received a DAF credit become major donors at a rate roughly **`r round(p1[group == "Ever had a DAF credit", rate] / p1[group == "No soft credits ever", rate])` times** that of people with no soft credits. Only about `r pct(mean(panel$ever_soft), 1)` of prospects have any soft-credit history, so this is a short, high-value list.
+
+*Idea:* build a **DAF stewardship program**: identify DAF-giving constituents, make sure they know they can recommend grants to PBS Utah, and ask them for it directly. This is the same channel the sponsor says major donors use.
+
+## 2. Half of new major donors are returning ones
+
+```{r pat-returning}
+p2 <- panel[, .(prospects = comma(.N), became_major = sum(y), rate = mean(y)),
+            by = .(group = ifelse(ever_major == 1, "Gave $1,200+ in an earlier year", "Never at $1,200+"))]
+rr_ret <- p2[grepl("earlier", group), rate]; rr_new <- p2[grepl("Never", group), rate]
+ggplot(p2, aes(group, rate, fill = group)) + geom_col(width = 0.55, show.legend = FALSE) +
+  geom_text(aes(label = paste0(pct(rate, 2), "\n(", became_major, " of ", prospects, ")")), vjust = -0.2, size = 3.6) +
+  scale_fill_manual(values = c(unname(pal["blue"]), unname(pal["grey"]))) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.3))) +
+  labs(title = "Former major donors who dipped are the most likely to come back",
+       subtitle = paste0("Share who gave $1,200+ next year, by whether they had ever given $1,200+ before (about ", round(rr_ret / rr_new), "x difference)"),
+       x = NULL, y = "Became a major donor next year")
+p2[, rate := pct(rate, 2)]
+p2 |> kable(col.names = c("Group", "Prospects", "Became major next year", "Rate"),
+            caption = "Prospects who were at $1,200+ in an earlier year are far more likely to cross $1,200 again")
+```
+
+**What this shows:** people who were at $1,200+ in a past year and dipped below it convert at a far higher rate than anyone else (about `r round(rr_ret / rr_new)` times as often). *Idea:* a **"welcome back" list** for Major Gifts: former major donors who dipped, ordered by the model, with a call from an officer before year end. This is the cheapest list to work.
+
+## 3. The ladder: a few hundred people near the line produce most of the new major donors
+
+```{r pat-ladder}
+p3 <- panel[, .(prospects = .N, became_major = sum(y), rate = mean(y)),
+            by = .(band = cut(amt_t, c(-1, 0, 100, 500, 1199), labels = c("$0", "$1-$100", "$101-$500", "$501-$1,199")))]
+p3[, share_of_events := became_major / sum(became_major)]
+ggplot(p3, aes(band, rate, fill = band == "$501-$1,199")) + geom_col(width = 0.6, show.legend = FALSE) +
+  scale_fill_manual(values = c(`TRUE` = unname(pal["coral"]), `FALSE` = unname(pal["grey"]))) +
+  geom_text(aes(label = paste0(ifelse(rate < 0.01, pct(rate, 2), pct(rate, 1)), "\n", pct(share_of_events, 0), " of all events")), vjust = -0.2, size = 3.4) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.3))) +
+  labs(title = "People who gave $501-$1,199 this year are the strongest prospects",
+       subtitle = "Share who gave $1,200+ next year, by giving this year (FY2021 to FY2025 pooled)", x = "Credited giving this year", y = "Became a major donor next year")
+```
+
+**What this shows:** conversion rate by this year's giving, with the share of all new major donors that comes from each band. A small group at $501–$1,199 produces most new major donors, and nobody sits in the middle: almost no one gave between $800 and $1,199, so people tend to **jump** over the threshold (usually with a soft credit) rather than creep up to it. *Idea:* don't rely on gradual "upgrade" mail asks to move people from $500 to $1,200; a personal, DAF-aware ask is a better fit for a jump.
+
+## 4. When gifts arrive
+
+```{r pat-season, fig.height=3.6}
+mon <- rbind(soft[, .(m = month(as.IDate(credit_date)), dollars = credit_amount, kind = "Soft credits")],
+             u[payment_amount >= 250, .(m = month(credit_date), dollars = payment_amount, kind = "Payments of $250+")])
+mon <- mon[, .(dollars = sum(dollars)), by = .(m, kind)][, share := dollars / sum(dollars), by = kind]
+mon[, mlab := factor(month.abb[m], month.abb[c(7:12, 1:6)])]            # fiscal-year order, July first
+ggplot(mon, aes(mlab, share, fill = kind)) + geom_col(position = "dodge", width = 0.75) +
+  geom_text(data = mon[, .SD[which.max(share)], by = kind], aes(label = paste0(month.abb[m], ": ", percent(share, accuracy = 1))),
+            position = position_dodge(0.75), vjust = -0.5, size = 3.6, fontface = "bold", show.legend = FALSE) +
+  scale_fill_manual(values = unname(pal[c("orange", "blue")])) + scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Large gifts and soft credits are spread across the year, not only at year-end",
+       subtitle = "Share of each gift type's dollars by calendar month (fiscal year starts in July)", x = NULL, y = "Share of dollars", fill = NULL) +
+  theme(legend.position = "top")
+peak <- mon[, .SD[which.max(share)], by = kind]
+```
+
+**What this shows:** which months bring in large gifts and soft credits. Soft credits peak in `r month.name[peak[kind == "Soft credits", m]]` (`r pct(peak[kind == "Soft credits", share], 0)` of the year's soft-credit dollars) and large payments in `r month.name[peak[kind == "Payments of $250+", m]]` (`r pct(peak[kind == "Payments of $250+", share], 0)`). *Idea:* time Major Gifts outreach to land just before each type's busiest months, rather than assuming everything happens in December.
+
+## 5. Age and IRA gifts
+
+```{r pat-age}
+p5 <- panel[, .(prospects = comma(.N), became_major = sum(y), rate = mean(y)),
+            by = .(age = cut(age_t, c(0, 40, 55, 70, 120), labels = c("Under 40", "40-55", "56-70", "Over 70")))][order(age)]
+ggplot(p5, aes(age, rate, fill = age == "Over 70")) + geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = pct(rate, 3)), vjust = -0.5, size = 3.8) +
+  scale_fill_manual(values = c(`TRUE` = unname(pal["coral"]), `FALSE` = unname(pal["grey"]))) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.01), expand = expansion(mult = c(0, 0.2))) +
+  labs(title = "Prospects over 70 convert at more than twice the rate of those under 40",
+       subtitle = "Share who gave $1,200+ next year, by age (FY2021 to FY2025 pooled)", x = "Age", y = "Became a major donor next year")
+p5_ratio <- p5[age == "Over 70", rate] / p5[age == "Under 40", rate]
+p5[, rate := pct(rate, 3)]
+p5 |> kable(col.names = c("Age", "Prospects", "Became major next year", "Rate"),
+            caption = "Older prospects convert more often")
+```
+
+Prospects over 70 convert at about `r round(p5_ratio, 1)` times the rate of those under 40. Sponsor notes say many major donors give through IRA distributions, which are available from age 70½. *Idea:* add an **IRA charitable-distribution** ask to the outreach for prospects over 70 with a long giving history.
+
+## 6. Personalizing the ask
+
+Every prospect in the list file (below) comes with the **channel they have responded to** (mail, email, digital) and their **top Passport genre**, so the officer can tailor the message. This is descriptive personalization, not a model: campaign response rates were low in every channel in the EDA and Passport viewing did not predict lapse.
+
+## 7. What we tested that does not help
+
+| Idea | What we found |
+|---|---|
+| **Annualized monthly rate** ("they pay $90 a month, so they will cross $1,200") | Of `r panel[runrate > MAJOR, .N]` prospects whose monthly rate already exceeded $1,200 a year, `r panel[runrate > MAJOR, sum(y)]` became major donors next year |
+| **Combined spouse giving** ("a couple giving $700 each is a major household") | Of `r panel[has_spouse == 1 & hh_amt_t >= MAJOR, .N]` person-years where a couple together was already above $1,200, `r panel[has_spouse == 1 & hh_amt_t >= MAJOR, sum(y)]` became major next year |
+| **Passport viewing** | No effect on lapse (EDA) and negligible importance in the model |
+| **Campaign volume** | Negligible importance; same-year campaign records leak the answer |
+| **Demographics** | Small effects (EDA) and low importance |
+
+# Prospect list for FY2027
+
+**What this shows:** the deliverable the sponsor asked for: a ranked table of the most promising prospects. We retrain the chosen model on **all five years** of panels (outcomes through FY2026), score every current prospect using giving through FY2026, and write the top 1,000 to a file.
+
+```{r prospect-list}
+# free memory from the validation models before the final fit on all years
+rm(cv_runs, in_scores, fin, sp, gain_df, bs); invisible(gc())
+all_tr <- panel
+fin_all <- score_all(all_tr, panel_2026)
+sc26 <- fin_all$scores[[best_name]]
+
+# preferred channel: the communication method a person has responded to most
+resp <- merge(cm[responded == TRUE], codes[, .(marketing_code, communication_method)], by = "marketing_code")
+resp <- resp[!communication_method %chin% c("Legacy", "Miscellaneous")]   # not real outreach channels
+chan <- resp[, .N, by = .(cid = constituent_id, communication_method)][order(-N)][, .SD[1], by = cid][, .(cid, preferred_channel = communication_method)]
+# top Passport genre over the last 3 fiscal years
+genre <- pv[fiscal_year >= 2024, .(titles = sum(titles_viewed)), by = .(cid = constituent_id, genre)][order(-titles)][, .SD[1], by = cid][, .(cid, top_passport_genre = genre)]
+in_port_27 <- unique(cult[selected == TRUE, synthetic_id])   # ever in a portfolio, FY2022-FY2025
+
+pl <- copy(panel_2026)[, score := sc26][order(-score)][1:1000]
+pl[, rank := .I]
+pl <- merge(pl, chan, by = "cid", all.x = TRUE); pl <- merge(pl, genre, by = "cid", all.x = TRUE); setorder(pl, rank)
+prospects <- pl[, .(rank, constituent_id = cid,
+                    segment = ifelse(ever_major == 1, "Returning major donor", "First-time prospect"),
+                    giving_FY2026 = round(amt_t), soft_credits_FY2026 = round(soft_t), best_year_ever = round(max_annual),
+                    years_given = n_years, ever_daf_credit = daf_ever == 1, age = round(age_t),
+                    ever_in_officer_portfolio = cid %chin% in_port_27,
+                    preferred_channel = fifelse(is.na(preferred_channel), "none on record", preferred_channel),
+                    top_passport_genre = fifelse(is.na(top_passport_genre), "none on record", top_passport_genre),
+                    model_score_percentile = round(100 * (1 - (rank - 1) / nrow(panel_2026)), 2))]
+fwrite(prospects, "PBS_Utah_Major_Donor_Prospects_FY2027.csv")
+prospects[1:12] |> kable(caption = "Top 12 of 1,000 prospects (synthetic IDs). The full list is saved as PBS_Utah_Major_Donor_Prospects_FY2027.csv")
+```
+
+The list contains `r sum(prospects$segment == "First-time prospect")` first-time prospects and `r sum(prospects$segment == "Returning major donor")` returning major donors, and `r pct(mean(!prospects$ever_in_officer_portfolio), 0)` of the people on it have never been in an officer portfolio. Because there is no outcome yet for FY2027, the list's quality rests on the holdout results above.
+
+# Results
+
+```{r results-numbers, include=FALSE}
+fbest <- final_tab[Model == best_name]
+```
+
+**What we built.** A ranked list of prospects most likely to give $1,200 or more next year, using each person's giving history (payments and soft credits), soft-credit and DAF history, payment behavior, household giving and engagement. We compared a benchmark and four model types with forward-in-time validation, tuned the flexible ones, and picked **`r best_name`** using cross-validation only.
+
+**How well does it work?** On a FY2026 holdout the model was never tuned on:
+
+- PR-AUC `r fbest$"Holdout PR-AUC"` versus `r fl$"Holdout PR-AUC"` for ranking by last year's giving and `r pct(mean(y_te), 3)` for random picking.
+- ROC-AUC `r fbest$"Holdout ROC-AUC"`.
+- The top 500 prospects contained `r fbest$"Holdout top 500"` of the `r sum(y_te)` new major donors, and the top 1,000 contained `r fbest$"Holdout top 1000"`.
+- In-sample performance is higher than holdout performance, as expected for flexible models on rare events, so the holdout figures are the estimate to plan around.
+
+**Can the model solve the business problem?** Partly, and in a specific way:
+
+- **Yes, as a ranking tool.** It concentrates future major donors far above chance and, in the first few hundred contacts, finds somewhat more of them than a free rule that ranks by last year's giving; by a list of 1,000 the two are close. A list of 1,000 people (eight officer portfolios) captures most new major donors, and about half of the people on it have never been in a portfolio (but nearly all of the true hits had been, so the whitespace value is still untested).
+- **Not as a replacement for judgment.** With under 100 events a year, the improvement over the benchmark is positive but uncertain, and the model should be monitored as new years arrive.
+- **Not yet for $5,000+ and above.** There are too few events to model those levels. The $2,000 check is encouraging but based on few events.
+
+**What PBS Utah should do with it.**
+
+1. Use the list to expand Major Gifts outreach beyond today's portfolios, starting with the returning-major-donor group and the soft-credit/DAF group.
+2. Test it: randomly split the top prospects into contacted and held-out groups and measure the real increase in major gifts (the cultivation experiment shows how to do this).
+3. Confirm the definition with PBS Utah: is $1,200 measured per fiscal year or calendar year, and should households be treated as one prospect?
+
+**Limitations.** The data is synthetic and the number of positives is small, so all figures are estimates with wide ranges. The model describes associations, not causes. We could not model giving above $5,000. Household effects were tested as features, but the target is individual, so a couple whose combined giving crosses $1,200 is not treated as one prospect. Records outside the donor file (people who have never given) are not scored.
+
+**Next steps for the group notebook.** Compare this model with teammates' models on the same folds and benchmark, add wealth-screening or university prospect-research data if available, and test a household-level target.
+
+# Reproducibility
+
+```{r session-info}
+sessionInfo()
+```
