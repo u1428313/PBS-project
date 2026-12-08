@@ -44,10 +44,10 @@ This was a team project with Heidi Hatch and other classmates. This repository h
 
 | Notebook | What I did |
 |---|---|
-| [`01_eda.Rmd`](01_eda.Rmd) | Exploratory analysis of the nine sponsor tables (three too large for Excel): data quality, ID linking, legacy-system double counting, leakage from snapshot fields, and an officer-outreach experiment |
-| [`02_major_donor_model.Rmd`](02_major_donor_model.Rmd) | Reframed the project around the sponsor's major-donor question; built a leak-free donor-year panel; tested benchmarks, logistic regression, a decision tree, a random forest, XGBoost and an ensemble; ran business validation and pattern analysis; produced an FY2027 prospect list |
+| [`PBS_Utah_Individual_EDA.Rmd`](PBS_Utah_Individual_EDA.Rmd) | Exploratory analysis of the nine sponsor tables (three too large for Excel): data quality, ID linking, legacy-system double counting, leakage from snapshot fields, and an officer-outreach experiment |
+| [`PBS_Utah_Major_Donor_Model.Rmd`](PBS_Utah_Major_Donor_Model.Rmd) | Reframed the project around the sponsor's major-donor question; built a leak-free donor-year panel; tested benchmarks, logistic regression, a decision tree, a random forest, XGBoost and an ensemble; ran business validation and pattern analysis; produced an FY2027 prospect list |
 
-Rendered reports (code shown, with charts): [`docs/01_eda.html`](01_eda.html) and [`docs/02_major_donor_model.html`](02_major_donor_model.html).
+Rendered reports (code shown, with charts): [`PBS_Utah_Individual_EDA.html`](PBS_Utah_Individual_EDA.html) and [`PBS_Utah_Major_Donor_Model.html`](PBS_Utah_Major_Donor_Model.html).
 
 ## Approach
 
@@ -134,11 +134,15 @@ My EDA also treated soft credits as non-giving and called Passport viewing a dea
 ```
 .
 ├── README.md
-├── notebooks/
-│   ├── 01_eda.Rmd                 # individual exploratory analysis
-│   └── 02_major_donor_model.Rmd   # individual modeling notebook
-├── docs/                          # knitted HTML reports (see "How to reproduce")
-└── images/                        # charts used in this README
+├── PBS_Utah_Individual_EDA.Rmd
+├── PBS_Utah_Individual_EDA.html
+├── PBS_Utah_Major_Donor_Model.Rmd
+├── PBS_Utah_Major_Donor_Model.Rmd
+├── first_time_vs_returning.png
+├── soft_credits.png
+├── topk_vs_rule.png        
+└── PBS_Utah_Individual_EDA.Rmd
+
 ```
 
 ## How to reproduce
