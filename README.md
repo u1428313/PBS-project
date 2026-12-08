@@ -44,16 +44,16 @@ This was a team project with Heidi Hatch and other classmates. This repository h
 
 | Notebook | What I did |
 |---|---|
-| [`01_eda.Rmd`](notebooks/01_eda.Rmd) | Exploratory analysis of the nine sponsor tables (three too large for Excel): data quality, ID linking, legacy-system double counting, leakage from snapshot fields, and an officer-outreach experiment |
-| [`02_major_donor_model.Rmd`](notebooks/02_major_donor_model.Rmd) | Reframed the project around the sponsor's major-donor question; built a leak-free donor-year panel; tested benchmarks, logistic regression, a decision tree, a random forest, XGBoost and an ensemble; ran business validation and pattern analysis; produced an FY2027 prospect list |
+| [`01_eda.Rmd`](01_eda.Rmd) | Exploratory analysis of the nine sponsor tables (three too large for Excel): data quality, ID linking, legacy-system double counting, leakage from snapshot fields, and an officer-outreach experiment |
+| [`02_major_donor_model.Rmd`](02_major_donor_model.Rmd) | Reframed the project around the sponsor's major-donor question; built a leak-free donor-year panel; tested benchmarks, logistic regression, a decision tree, a random forest, XGBoost and an ensemble; ran business validation and pattern analysis; produced an FY2027 prospect list |
 
-Rendered reports (code shown, with charts): [`docs/01_eda.html`](docs/01_eda.html) and [`docs/02_major_donor_model.html`](docs/02_major_donor_model.html).
+Rendered reports (code shown, with charts): [`docs/01_eda.html`](01_eda.html) and [`docs/02_major_donor_model.html`](02_major_donor_model.html).
 
 ## Approach
 
 **1. Count soft credits as giving.** When a donor recommends a gift from their donor-advised fund, the check comes from the fund, so the gift is recorded as an organization's payment. The sponsor's data dictionary credits it to the person. I combined current payments, legacy payments (used for history only, never double-counted) and soft credits into one table of credited giving per person per fiscal year.
 
-![Soft credits](images/soft_credits.png)
+![Soft credits](soft_credits.png)
 
 **2. Build a leak-free panel and test forward in time.** Each row is one prospect in one fiscal year *t* (FY2021–FY2025), with 53 features known by June 30 of year *t*: giving level and history, soft-credit and DAF history, years since a major year, payment behavior, campaigns, Passport viewing, spouse giving and a few demographics. The target is credited giving of $1,200+ in year *t*+1. Snapshot fields updated after the gifts (lifetime giving, major-donor class, sustainer flag) are excluded because they leak the answer.
 
@@ -71,7 +71,7 @@ Rendered reports (code shown, with charts): [`docs/01_eda.html`](docs/01_eda.htm
 
 On the FY2026 holdout, 88 of 135,950 prospects became major donors.
 
-![Top-k results](images/topk_vs_rule.png)
+![Top-k results](topk_vs_rule.png)
 
 | Holdout (FY2026) | XGBoost | Last year's giving | Random |
 |---|---|---|---|
@@ -82,7 +82,7 @@ On the FY2026 holdout, 88 of 135,950 prospects became major donors.
 
 XGBoost had the best cross-validated PR AUC, and on the holdout it leads at 500 and trails at 1,000. A bootstrap of the holdout cannot separate it from the free rule. With fewer than 100 events, a swing of 10 people is noise.
 
-![First-time vs returning](images/first_time_vs_returning.png)
+![First-time vs returning](first_time_vs_returning.png)
 
 Splitting new major donors into **returning** ones (gave $1,200+ before, dipped, came back) and **first-time** ones shows where the real difficulty is:
 
